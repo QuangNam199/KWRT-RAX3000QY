@@ -114,7 +114,19 @@ jobs:
           for radio in IPQ5018 QCN6122; do
             grep -aq CMCC-RAX3000Q "package/ipq-wifi-cmcc_rax3000q/files/board-2.bin.$radio"
           done
-          sed -n '/^diff --git .*\/11-ath11k-caldata /,$p' "$port"/0001-cmcc-rax3000q-nss.patch | patch -p1 --batch -F1
+          cal=$target/ipq50xx/base-files/etc/hotplug.d/firmware/11-ath11k-caldata
+          cat > "$RUNNER_TEMP/rax-cal" <<'CAL'
+          if [ "$board" = cmcc,rax3000q ] || [ "$board" = cmcc,rax3000qy ]; then
+            case "$FIRMWARE" in
+              ath11k/IPQ5018/hw1.0/cal-ahb-c000000.wifi.bin) caldata_extract "0:art" 0x1000 0x20000; exit $? ;;
+              ath11k/QCN6122/hw1.0/cal-ahb-b00a040.wifi.bin) caldata_extract "0:art" 0x26800 0x20000; exit $? ;;
+            esac
+          fi
+          CAL
+          sed -i "/^board=\$(board_name)/r $RUNNER_TEMP/rax-cal" "$cal"
+          grep -F '0x26800 0x20000; exit' "$cal"
+          sh -n "$cal"
+          cp "$cal" "$GITHUB_WORKSPACE/diagnostics/"
           sed -i -e '/nand-ecc-\(strength\|step-size\) =/d' -e '/nand-ecc-engine =/a\        nand-ecc-step-size = <512>;\n        nand-ecc-strength = <4>;' -e '/^&q6v5_wcss {/,/^};/s/"disabled"/"okay"/' -e '/^&wifi1\? {/,/^};/s/"disabled"/"okay"/' -e 's@root=/dev/ubiblock0_1 @root=/dev/ubiblock0_1 ubi.mtd=rootfs @' "$dts"
           grep -E 'ecc-|status =|bootargs-append|calibration-variant' "$dts"
           test "$(grep -c 'nand-ecc-strength = <4>' "$dts")" = 1
