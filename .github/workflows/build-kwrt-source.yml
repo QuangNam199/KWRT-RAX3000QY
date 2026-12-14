@@ -2,7 +2,7 @@ name: Build KWRT 25.12 from source
 on:
   workflow_dispatch:
   push:
-    branches: [main]
+    branches: [kwrt-qy-radio-check]
     paths: [.github/workflows/build-kwrt-source.yml]
 permissions:
   contents: read
@@ -14,9 +14,7 @@ jobs:
       run:
         shell: bash
     env:
-      KWRT_SHA: 8461dfbe9f8ff49f23f03a65fcbba1bd42a524dd
-      OPENWRT_SHA: 8d054d984a54c9ff4a733b14cd7400742e844b46
-      IPQ50XX_SHA: 14a07b78e9ac9d604547533550e6aa41955ac588
+      KWRT_SHA: a25f04ce829a740e8a4565b485262361f4cd461b
       PROFILE: cmcc_rax3000q
       TARGET: qualcommax/ipq50xx
     steps:
@@ -32,6 +30,13 @@ jobs:
           df -h .
       - name: Prepare KWRT and validate device profile
         run: |
+          set -euo pipefail
+          git clone --depth 1 https://github.com/ruoshui66697/openwrt-main-cmcc-rax3000q-618nss.git port
+          git -C port fetch --depth=1 origin 4980837dcb6aa9ea04dde11826c4346a748dbdd9
+          git -C port checkout --detach FETCH_HEAD
+          OPENWRT_SHA=$(git ls-remote https://github.com/openwrt/openwrt.git refs/heads/openwrt-25.12 | cut -f1)
+          IPQ50XX_SHA=$(git ls-remote https://github.com/openwrt/openwrt.git refs/heads/main | cut -f1)
+          test -n "$OPENWRT_SHA" && test -n "$IPQ50XX_SHA"
           git init -q kwrt
           git -C kwrt fetch --depth=1 https://github.com/kiddin9/Kwrt.git "$KWRT_SHA"
           git -C kwrt checkout --detach FETCH_HEAD
@@ -95,10 +100,52 @@ jobs:
           sed '/^CONFIG_TARGET_\(ALL_PROFILES\|MULTI_PROFILE\)=/d' "$common/.config" > .config
           cat "$device/.config" >> .config
           printf '\nCONFIG_TARGET_MULTI_PROFILE=y\n# CONFIG_TARGET_ALL_PROFILES is not set\nCONFIG_TARGET_qualcommax_ipq50xx_DEVICE_%s=y\n' "$PROFILE" >> .config
+          port=../port/openwrt
+          target=target/linux/qualcommax
+          dts=$target/dts/ipq5018-rax3000q.dts
+          grep -Eq 'KERNEL_PATCHVER.*6\.18' "$target/Makefile"
+          cp "$port/tree/$target/patches-6.18/0810-mtd-spinand-add-support-for-Dosilicon-DS35Q1GA-DS35M1GA.patch" "$target/patches-6.18/"
+          grep -F '0x21)' "$target"/patches-6.18/0810-*Dosilicon*
+          cp -a "$port/tree/package/ipq-wifi-cmcc_rax3000q" package/
+          for radio in IPQ5018 QCN6122; do
+            grep -aq CMCC-RAX3000Q "package/ipq-wifi-cmcc_rax3000q/files/board-2.bin.$radio"
+          done
+          sed -n '/^diff --git .*\/11-ath11k-caldata /,$p' "$port"/0001-cmcc-rax3000q-nss.patch | patch -p1 --batch -F1
+          sed -i -e '/nand-ecc-\(strength\|step-size\) =/d' -e '/nand-ecc-engine =/a\        nand-ecc-step-size = <512>;\n        nand-ecc-strength = <4>;' -e '/^&q6v5_wcss {/,/^};/s/"disabled"/"okay"/' -e '/^&wifi1\? {/,/^};/s/"disabled"/"okay"/' -e 's@root=/dev/ubiblock0_1 @root=/dev/ubiblock0_1 ubi.mtd=rootfs @' "$dts"
+          grep -E 'ecc-|status =|bootargs-append|calibration-variant' "$dts"
+          test "$(grep -c 'nand-ecc-strength = <4>' "$dts")" = 1
+          cp "$dts" "$GITHUB_WORKSPACE/diagnostics/"
+          sed -i '/^define Device\/cmcc_rax3000q$/,/^endef$/ { /^endef/i\  DEVICE_PACKAGES := ath11k-firmware-ipq5018-qcn6122 ipq-wifi-cmcc_rax3000q
+          }' "$definition"
+          # Use the native firewall4 for this kernel, not the old feed override.
+          rm -f package/feeds/kiddin9/firewall4 package/feeds/kiddin9/shortcut-fe package/feeds/kiddin9/simulated-driver
+          sed -i '/^CONFIG_\(ALL_NONSHARED\|IB\|IB_STANDALONE\|PACKAGE_wifi-scripts\|PACKAGE_luci-nginx\|PACKAGE_firewall\|LUCI_LANG_zh_Hans\|KERNEL_DEBUG_INFO_BTF\|PACKAGE_miniupnpd-iptables\)=/d' .config
+          cat >> .config <<'CFG'
+          # CONFIG_ALL_NONSHARED is not set
+          # CONFIG_IB is not set
+          # CONFIG_PACKAGE_kmod-simulated-driver is not set
+          # CONFIG_PACKAGE_kmod-shortcut-fe is not set
+          CONFIG_PACKAGE_luci=y
+          CONFIG_LUCI_LANG_vi=y
+          CONFIG_PACKAGE_luci-i18n-base-vi=y
+          CONFIG_PACKAGE_firewall4=y
+          CONFIG_PACKAGE_kmod-ath11k-smallbuffers=y
+          CONFIG_PACKAGE_kmod-ath11k-ahb=y
+          CONFIG_PACKAGE_ath11k-firmware-ipq5018-qcn6122=y
+          CONFIG_PACKAGE_ipq-wifi-cmcc_rax3000q=y
+          CONFIG_PACKAGE_wifi-scripts=y
+          CONFIG_PACKAGE_wpad-basic-mbedtls=y
+          CONFIG_PACKAGE_ppp-mod-pppoe=y
+          CONFIG_PACKAGE_odhcp6c=y
+          CONFIG_PACKAGE_zram-swap=y
+          CONFIG_TARGET_ROOTFS_SQUASHFS=y
+          CONFIG_TARGET_ROOTFS_INITRAMFS=y
+          CONFIG_TARGET_INITRAMFS_COMPRESSION_ZSTD=y
+          CFG
           make defconfig
-          sed -n '/# Wireless Drivers/,/# end of Wireless Drivers/p' .config | sed 's/=m$/=n/' >> .config
-          sed -i 's/\(kmod-qca.*\)=m$/\1=n/' .config
-          make defconfig
+          grep -E '^(CONFIG_PACKAGE_(kmod-ath11k|ipq-wifi-cmcc|ath11k-firmware|firewall4|luci-i18n-base-vi|zram-swap)|CONFIG_TARGET_qualcommax)' .config
+          grep -Fx 'CONFIG_PACKAGE_ipq-wifi-cmcc_rax3000q=y' .config
+          grep -Fx 'CONFIG_PACKAGE_firewall4=y' .config
           grep -Fx "CONFIG_TARGET_qualcommax_ipq50xx_DEVICE_$PROFILE=y" .config
           test "$(grep -Ec '^CONFIG_TARGET_qualcommax_ipq50xx_DEVICE_.*=y$' .config)" -eq 1
           cp .config "$GITHUB_WORKSPACE/diagnostics/build.config"
@@ -122,6 +169,10 @@ jobs:
             printf '%s  %s\n' "$expected" "$image" | sha256sum -c -
             cp "$image" "$GITHUB_WORKSPACE/firmware/"
           done
+          cp *cmcc_rax3000q*.manifest "$GITHUB_WORKSPACE/firmware/"
+          grep -E '^(kernel |kmod-ath11k|ipq-wifi-cmcc|ath11k-firmware|firewall4 |wifi-scripts |zram-swap |luci-i18n-base-vi )' *cmcc_rax3000q*.manifest
+          for p in kmod-ath11k-ahb ath11k-firmware-ipq5018-qcn6122 ipq-wifi-cmcc_rax3000q firewall4 zram-swap; do grep -q "^$p " *cmcc_rax3000q*.manifest; done
+          find . -maxdepth 1 -name '*cmcc_rax3000q*initramfs*' -exec cp -t "$GITHUB_WORKSPACE/firmware/" {} +
           cp profiles.json "$GITHUB_WORKSPACE/diagnostics/source-revisions.txt" "$GITHUB_WORKSPACE/firmware/"
           cd "$GITHUB_WORKSPACE/firmware"
           sha256sum -- kwrt-* profiles.json source-revisions.txt > SHA256SUMS
@@ -129,7 +180,7 @@ jobs:
       - name: Upload verified firmware
         uses: actions/upload-artifact@v4
         with:
-          name: kwrt-25.12-source-cmcc_rax3000q
+          name: kwrt-25.12-DS35M1GA-lab-only
           path: firmware/
           if-no-files-found: error
       - name: Upload diagnostics
