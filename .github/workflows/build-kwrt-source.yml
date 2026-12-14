@@ -35,7 +35,7 @@ jobs:
           git -C port fetch --depth=1 origin 4980837dcb6aa9ea04dde11826c4346a748dbdd9
           git -C port checkout --detach FETCH_HEAD
           OPENWRT_SHA=$(git ls-remote https://github.com/openwrt/openwrt.git refs/heads/openwrt-25.12 | cut -f1)
-          IPQ50XX_SHA=$(git ls-remote https://github.com/openwrt/openwrt.git refs/heads/main | cut -f1)
+          IPQ50XX_SHA=c50ee0928dfe93dd772b2cde9b00e47c7fdc93c1
           test -n "$OPENWRT_SHA" && test -n "$IPQ50XX_SHA"
           git init -q kwrt
           git -C kwrt fetch --depth=1 https://github.com/kiddin9/Kwrt.git "$KWRT_SHA"
@@ -86,6 +86,10 @@ jobs:
           mkdir -p "$RUNNER_TEMP/patches"
           cp -a "$common/patches/." "$device/patches/." "$RUNNER_TEMP/patches/"
           while IFS= read -r -d '' item; do
+            if grep -q '951-wifi-ath11k-introduct-CONFIG_ATH11K_SMALLBUFFERS' "$item"; then
+              sed -i '/^diff --git .*mac80211\/ath.mk /,/^diff --git .*951-wifi-ath11k/s/+kmod-ath +@DRIVER_11AC_SUPPORT +@DRIVER_11AX_SUPPORT/+kmod-mac80211 +@DRIVER_11AC_SUPPORT +@DRIVER_11AX_SUPPORT/g' "$item"
+            fi
+            echo "Applying $item"
             case "$item" in
               *.bin.patch) git apply "$item" ;;
               *.revert.patch) patch -R --batch -p1 -F1 -i "$item" ;;
