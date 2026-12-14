@@ -46,6 +46,9 @@ jobs:
           make info 2>&1 | tee "$GITHUB_WORKSPACE/diagnostics/imagebuilder-info.log"
           grep -Eq "^[[:space:]]*$PROFILE:" "$GITHUB_WORKSPACE/diagnostics/imagebuilder-info.log"
           grep -hE '^Package: (ipq-wifi-cmcc|ath11k-firmware-ipq|kmod-nft-nat)' packages/Packages || true
+          cat repositories.conf
+          ls packages | grep -Ei 'ipq-wifi-cmcc|nft-nat|firewall4|luci-lib-fs|luci-i18n-base-zh-cn' || true
+          sed -i -E 's@file:/+www/wwwroot/dl.openwrt.ai/@https://dl.openwrt.ai/@g' repositories.conf
           make image PROFILE="$PROFILE" PACKAGES="ath11k-firmware-ipq5018-qcn6122" 2>&1 | tee "$GITHUB_WORKSPACE/diagnostics/build.log"
 
       - name: Verify firmware metadata and checksums
@@ -74,6 +77,9 @@ jobs:
           dumpimage -T flat_dt -p "$idx" -o "$RUNNER_TEMP/board.dtb" "$RUNNER_TEMP/kernel.itb"
           dtc -q -I dtb -O dts "$RUNNER_TEMP/board.dtb" > board.dts
           grep -Ei 'wifi@|wlan@|qcn6122|calibration|board-id|board-name|cmcc,|qcom,ipq5018-wifi|art@' board.dts || true
+          awk '/wifi@/{p=1} p && /wifi@|status =|calibration|board-id|variant|nvmem/{print} p && /^\t\t};/{p=0}' board.dts
+          grep -Ei 'label =|calibration|art@|nvmem-cell-names' board.dts | head -80
+          grep -E '^(luci-lib-fs|luci-i18n-base-zh-cn|kmod-nft|kmod-qca|kmod-dsa|kmod-phy|kmod-mdio)' ./*.manifest || true
           sha256sum -- * | tee SHA256SUMS
           sha256sum -c SHA256SUMS
           ls -lh
