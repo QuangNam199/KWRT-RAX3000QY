@@ -22,7 +22,7 @@ jobs:
       - name: Install ImageBuilder dependencies
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y build-essential file gawk gettext libncurses-dev libssl-dev python3 rsync unzip xsltproc zlib1g-dev zstd jq
+          sudo apt-get install -y build-essential file gawk gettext libncurses-dev libssl-dev python3 rsync unzip xsltproc zlib1g-dev zstd jq device-tree-compiler u-boot-tools
 
       - name: Download and verify KWRT 25.12 ImageBuilder
         shell: bash
@@ -45,7 +45,8 @@ jobs:
           cd "$RUNNER_TEMP/kwrt/builder"
           make info 2>&1 | tee "$GITHUB_WORKSPACE/diagnostics/imagebuilder-info.log"
           grep -Eq "^[[:space:]]*$PROFILE:" "$GITHUB_WORKSPACE/diagnostics/imagebuilder-info.log"
-          make image PROFILE="$PROFILE" 2>&1 | tee "$GITHUB_WORKSPACE/diagnostics/build.log"
+          grep -hE '^Package: (ipq-wifi-cmcc|ath11k-firmware-ipq|kmod-nft-nat)' packages/Packages || true
+          make image PROFILE="$PROFILE" PACKAGES="ath11k-firmware-ipq5018-qcn6122" 2>&1 | tee "$GITHUB_WORKSPACE/diagnostics/build.log"
 
       - name: Verify firmware metadata and checksums
         shell: bash
@@ -64,7 +65,15 @@ jobs:
           cp profiles.json "$GITHUB_WORKSPACE/firmware/"
           find . -maxdepth 1 -type f -name "*-$PROFILE.manifest" -exec cp -t "$GITHUB_WORKSPACE/firmware" {} +
           cd "$GITHUB_WORKSPACE/firmware"
-          cp "$GITHUB_WORKSPACE"/diagnostics/imagebuilder-{url.txt,sha256} .
+          cp "$GITHUB_WORKSPACE"/diagnostics/{imagebuilder-url.txt,imagebuilder.sha256} .
+          grep -E '^(kernel |firewall4 |luci-base |kmod-(ath11k|qca|nft-nat)|ipq-wifi|ath11k-firmware|wpad)' ./*.manifest | tee drivers.txt
+          for pkg in ath11k-firmware-ipq5018-qcn6122 kmod-ath11k-ahb firewall4 luci-base; do grep -q "^$pkg " drivers.txt; done
+          tar -xOf *sysupgrade.bin "sysupgrade-$PROFILE/kernel" > "$RUNNER_TEMP/kernel.itb"
+          dumpimage -l "$RUNNER_TEMP/kernel.itb" | tee fit.txt
+          idx=$(awk '/Image [0-9]+ .*fdt/{print $2;exit}' fit.txt)
+          dumpimage -T flat_dt -p "$idx" -o "$RUNNER_TEMP/board.dtb" "$RUNNER_TEMP/kernel.itb"
+          dtc -q -I dtb -O dts "$RUNNER_TEMP/board.dtb" > board.dts
+          grep -Ei 'wifi@|wlan@|qcn6122|calibration|board-id|board-name|cmcc,|qcom,ipq5018-wifi|art@' board.dts || true
           sha256sum -- * | tee SHA256SUMS
           sha256sum -c SHA256SUMS
           ls -lh
@@ -72,7 +81,7 @@ jobs:
       - name: Upload verified firmware
         uses: actions/upload-artifact@v4
         with:
-          name: kwrt-25.12-qualcommax-ipq50xx-cmcc_rax3000q
+          name: kwrt-25.12-rax3000q-candidate-NOT-FOR-FLASH
           path: firmware/
           if-no-files-found: error
 
