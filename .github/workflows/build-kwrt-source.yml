@@ -8,6 +8,7 @@ permissions:
   contents: read
 jobs:
   build:
+    if: "!startsWith(github.event.head_commit.message, '[verify-5]')"
     runs-on: ubuntu-24.04
     timeout-minutes: 350
     defaults:
@@ -227,16 +228,16 @@ jobs:
           grep -Eq 'nand-ecc-strength = <0x0*4>' "$fw/board.dts"
           grep -Eq 'nand-ecc-step-size = <0x0*200>' "$fw/board.dts"
           awk '/wifi@(c000000|b00a040) \{/{w=1} w && /status = "okay"/{n++;w=0} /^\t\t};/{w=0} END{exit n!=2}' "$fw/board.dts"
-          unsquashfs -no-xattrs -d "$RUNNER_TEMP/root" "$RUNNER_TEMP/root.sqfs"
+          unsquashfs -no-xattrs -d "$RUNNER_TEMP/root" "$RUNNER_TEMP/root.sqfs" lib etc usr sbin
           root=$RUNNER_TEMP/root
           for radio in IPQ5018 QCN6122; do grep -aq CMCC-RAX3000Q "$root/lib/firmware/ath11k/$radio/hw1.0/board-2.bin"; done
           grep -E '0x26800 0x20000; exit|0x1000 0x20000; exit' "$root/etc/hotplug.d/firmware/11-ath11k-caldata"
           find "$root/lib/modules" -name 'ath11k*' | tee "$GITHUB_WORKSPACE/diagnostics/modules.txt"
           grep -q 'ath11k_ahb' "$GITHUB_WORKSPACE/diagnostics/modules.txt"
           find "$root" -name fw4 | grep /fw4$
-          cp ./*.manifest "$fw/"
-          grep -Eh '^(kernel |kmod-ath11k|ipq-wifi-cmcc|ath11k-firmware|firewall4 |wifi-scripts |zram-swap |luci-i18n-base-vi )' ./*.manifest
-          for p in kmod-ath11k-ahb ath11k-firmware-ipq5018-qcn6122 ipq-wifi-cmcc_rax3000q firewall4 zram-swap; do grep -q "^$p " ./*.manifest; done
+          cp ./*cmcc_rax3000q*.manifest "$fw/"
+          grep -Eh '^(kernel |kmod-ath11k|ipq-wifi-cmcc|ath11k-firmware|firewall4 |wifi-scripts |zram-swap |luci-i18n-base-vi )' ./*cmcc_rax3000q*.manifest
+          for p in kmod-ath11k-ahb ath11k-firmware-ipq5018-qcn6122 ipq-wifi-cmcc_rax3000q firewall4 zram-swap; do grep -q "^$p " ./*cmcc_rax3000q*.manifest; done
           find . -maxdepth 1 -name '*cmcc_rax3000q*initramfs*' -exec cp -t "$fw" {} +
           cp "$GITHUB_WORKSPACE/diagnostics/source-revisions.txt" "$fw/"
           cd "$fw"
@@ -255,3 +256,105 @@ jobs:
         with:
           name: kwrt-source-diagnostics
           path: diagnostics/
+
+  recheck:
+    if: startsWith(github.event.head_commit.message, '[verify-5]')
+    permissions:
+      actions: read
+      contents: read
+    runs-on: ubuntu-24.04
+    env:
+      PROFILE: cmcc_rax3000q
+      TARGET: qualcommax/ipq50xx
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 49407474197
+          name: raw-output-unverified-do-not-flash
+          path: openwrt/bin/targets/qualcommax/ipq50xx
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 49407474197
+          name: kwrt-source-diagnostics
+          path: diagnostics
+      - run: |
+          mkdir firmware
+          sudo apt-get update -qq
+          sudo apt-get install -y squashfs-tools u-boot-tools device-tree-compiler
+          ls -lh openwrt/bin/targets/qualcommax/ipq50xx
+          grep -E 'kernel |ath11k|firewall4 |zram-swap |luci-i18n-base-vi |ipq-wifi-' openwrt/bin/targets/qualcommax/ipq50xx/*rax3000q.manifest
+      - name: Verify device metadata, UBI, SHA256, board tree and installed files
+        run: |
+          set -euo pipefail
+          fw=$GITHUB_WORKSPACE/firmware
+          host=$GITHUB_WORKSPACE/openwrt/staging_dir/host/bin
+          cd "openwrt/bin/targets/$TARGET"
+          shopt -s nullglob
+          sys=(*-"$PROFILE"-squashfs-sysupgrade.bin)
+          ubi=(*-"$PROFILE"-squashfs-factory.ubi)
+          test "${#sys[@]}" = 1 && test "${#ubi[@]}" = 1 || exit 1
+          for f in "$sys" "$ubi"; do
+            test -s "$f"
+            test "$(stat -c %s "$f")" -le $((59392*1024))
+            awk -v n="$f" '{gsub(/^\*/,"",$2); sub(/^\.\//,"",$2); if ($2==n) print $1"  "n}' sha256sums | sha256sum -c -
+            cp "$f" "$fw/"
+          done
+          test "$(head -c4 "$ubi")" = UBI#
+          python3 - "$sys" "$fw/metadata.json" <<'PY'
+          import sys,json,pathlib
+          tail=pathlib.Path(sys.argv[1]).read_bytes()[-65536:]
+          for i in range(len(tail)):
+              if tail[i]!=123: continue
+              try: obj,end=json.JSONDecoder().raw_decode(tail[i:].decode('utf8','replace'))
+              except ValueError: continue
+              if isinstance(obj,dict) and 'supported_devices' in obj:
+                  pathlib.Path(sys.argv[2]).write_text(json.dumps(obj,indent=2))
+                  break
+          else: raise ValueError('Missing sysupgrade metadata')
+          PY
+          jq -e '.supported_devices | index("cmcc,rax3000q") != null' "$fw/metadata.json"
+          if test -s profiles.json; then
+            jq -e --arg t "$TARGET" --arg p "$PROFILE" '.target==$t and .profiles[$p]!=null' profiles.json
+            cp profiles.json "$fw/"
+          fi
+          tar -xOf "$sys" "sysupgrade-$PROFILE/root" > "$RUNNER_TEMP/root.sqfs"
+          tar -xOf "$sys" "sysupgrade-$PROFILE/kernel" > "$RUNNER_TEMP/kernel.itb"
+          dumpimage -l "$RUNNER_TEMP/kernel.itb" | tee "$fw/fit.txt"
+          idx=$(awk '/Image [0-9]+ .*fdt/{print $2;exit}' "$fw/fit.txt")
+          dumpimage -T flat_dt -p "$idx" -o "$RUNNER_TEMP/board.dtb" "$RUNNER_TEMP/kernel.itb"
+          dtc -q -I dtb -O dts "$RUNNER_TEMP/board.dtb" > "$fw/board.dts"
+          grep -E 'cmcc,rax3000q|nand-ecc-|wifi@|calibration-variant' "$fw/board.dts"
+          grep -Eq 'nand-ecc-strength = <0x0*4>' "$fw/board.dts"
+          grep -Eq 'nand-ecc-step-size = <0x0*200>' "$fw/board.dts"
+          awk '/wifi@(c000000|b00a040) \{/{w=1} w && /status = "okay"/{n++;w=0} /^\t\t};/{w=0} END{exit n!=2}' "$fw/board.dts"
+          unsquashfs -no-xattrs -d "$RUNNER_TEMP/root" "$RUNNER_TEMP/root.sqfs" lib etc usr sbin
+          root=$RUNNER_TEMP/root
+          for radio in IPQ5018 QCN6122; do grep -aq CMCC-RAX3000Q "$root/lib/firmware/ath11k/$radio/hw1.0/board-2.bin"; done
+          grep -E '0x26800 0x20000; exit|0x1000 0x20000; exit' "$root/etc/hotplug.d/firmware/11-ath11k-caldata"
+          find "$root/lib/modules" -name 'ath11k*' | tee "$GITHUB_WORKSPACE/diagnostics/modules.txt"
+          grep -q 'ath11k_ahb' "$GITHUB_WORKSPACE/diagnostics/modules.txt"
+          find "$root" -name fw4 | grep /fw4$
+          cp ./*cmcc_rax3000q*.manifest "$fw/"
+          grep -Eh '^(kernel |kmod-ath11k|ipq-wifi-cmcc|ath11k-firmware|firewall4 |wifi-scripts |zram-swap |luci-i18n-base-vi )' ./*cmcc_rax3000q*.manifest
+          for p in kmod-ath11k-ahb ath11k-firmware-ipq5018-qcn6122 ipq-wifi-cmcc_rax3000q firewall4 zram-swap; do grep -q "^$p " ./*cmcc_rax3000q*.manifest; done
+          for f in *cmcc_rax3000q*initramfs*.itb; do
+            awk -v n="$f" '{gsub(/^\*/,"",$2); sub(/^\.\//,"",$2); if ($2==n) print $1"  "n}' sha256sums | sha256sum -c -
+            dumpimage -l "$f" > "$fw/ram-fit.txt"
+          done
+          find . -maxdepth 1 -name '*cmcc_rax3000q*initramfs*' -exec cp -t "$fw" {} +
+          cp "$GITHUB_WORKSPACE/diagnostics/source-revisions.txt" "$fw/"
+          cd "$fw"
+          sha256sum -- * > SHA256SUMS
+          sha256sum -c SHA256SUMS
+          cat SHA256SUMS
+      - name: Upload verified firmware
+        uses: actions/upload-artifact@v4
+        with:
+          name: kwrt-25.12-DS35M1GA-lab-only
+          path: firmware/
+          if-no-files-found: error
